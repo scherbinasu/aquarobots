@@ -74,6 +74,8 @@ def safe_center(obj):
     except Exception:
         traceback.print_exc()
         return None
+    if type(c) == int:
+        return None
     return c
 
 
@@ -208,6 +210,7 @@ try:
     aquaRobot = AquaRobot()
     log("Запуск AquaRobot (камера + моторы + веб-интерфейс)...", "INFO")
     aquaRobot.start(cv2=cv2, FPS=5)
+    aquaRobot.motor_right.cor_kf =  1.1
     log("AquaRobot запущен успешно", "OK")
 
     Red    = colors.Red
@@ -221,12 +224,14 @@ try:
     all_color = [Yellow, Green, Red]
     queue_name = ['Yellow', 'Green', 'Red']
 
-    PID_yaw_port   = PID_regulator(-0.04, 0, 0, 0)
-    PID_speed_port = PID_regulator(0.0004, 0, 0, 90000)
-    PID_yaw_gate   = PID_regulator(-0.08, 0, 0, 0)
-    PID_speed_gate = PID_regulator(0.0004, 0, 0, 90000)
+    PID_yaw_port   = PID_regulator(-0.10, 0, 0, 0)
+    PID_speed_port = PID_regulator(0.0005, 0, 0, 90000)
+    PID_yaw_gate   = PID_regulator(0.06, 0, 0, 0)
+    PID_speed_gate = PID_regulator(0.0005, 0, 0, 90000)
     log("PID-регуляторы: port(yaw, speed), gate(yaw, speed)", "INFO")
-
+    img = aquaRobot.camera.get_frame()
+    h, w = img.shape[:2]
+    frame_center = Point(w / 2.0, h / 2.0)
     # ---------- Ожидание кнопки ----------
     log("Ожидание кнопки GPIO 4...", "STEP")
     while True:
@@ -377,8 +382,6 @@ try:
             cv2.putText(vis, f"top_y={min_y_point_contour}",
                         (10, min_y_point_contour - 6),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, BGR_CYAN, 2, cv2.LINE_AA)
-
-            frame_center = mask.getCenter()
             threshold = frame_center.y * 2 - 5 if frame_center else 480
 
             # пороговая линия
@@ -463,6 +466,107 @@ try:
             ]
             show_raw(vis, lines, "stage3 search")
             log(f"Поиск: dir={reverse} L={L} R={R}", "INFO")
+
+    # ---------- ЭТАП 4: поворот к воротам ----------
+    log("=== ЭТАП 4: поворот к воротам ===", "STEP")
+    while True:
+        img = aquaRobot.camera.get_frame()
+        mask, contours = findObj(img, Orange)
+
+        vis = img.copy()
+        draw_crosshair(vis, BGR_GRAY)
+        if contours:
+            overlay_contours(vis, contours[:2], BGR_ORANGE, alpha=0.4, thickness=2)
+
+        lines = [
+            ("ЭТАП 4: поворот к воротам", BGR_YELLOW),
+            (f"Контуров: {len(contours)}", BGR_WHITE),
+        ]
+        if len(contours) >= 1:
+            lines.append((f"#0 A={contours[0].getArea():.0f}", BGR_ORANGE))
+        if len(contours) >= 2:
+            lines.append((f"#1 A={contours[1].getArea():.0f}", BGR_ORANGE))
+
+        show_raw(vis, lines, f"stage4 contours={len(contours)}")
+        if mask is not None:
+            aquaRobot.gui.imshow("mask", mask.mask)
+
+        if len(contours) >= 2 and contours[1].getArea() > 500:
+            log(f"Этап 4: ворота найдены #1 A={contours[1].getArea():.1f} — стоп", "OK")
+            aquaRobot.motor_left.set_motor(0)
+            aquaRobot.motor_right.set_motor(0)
+            break
+
+        if len(contours) == 1:
+            log("Этап 4: найден 1 контур ворот, продолжаем вращение", "INFO")
+        else:
+            log("Этап 4: ворот нет, продолжаем вращение", "INFO")
+
+        aquaRobot.motor_left.set_motor(30 * ((2 * int(False)) - 1))
+        aquaRobot.motor_right.set_motor(30 * ((-2 * int(False)) + 1))
+
+    # ---------- ЭТАП 5: проезд через ворота ----------
+    log("=== ЭТАП 5: проезд через ворота ===", "STEP")
+    while True:
+        img = aquaRobot.camera.get_frame()
+        mask, c = findObj(img, Orange)
+
+        vis = img.copy()
+        draw_crosshair(vis, BGR_GRAY)
+        if c:
+            overlay_contours(vis, c[:2], BGR_ORANGE, alpha=0.4, thickness=2)
+
+        lines = [
+            ("ЭТАП 5: проезд через ворота", BGR_YELLOW),
+            (f"Контуров: {len(c)}", BGR_WHITE),
+        ]
+
+        if len(c) >= 2 and c[1].getArea() > 500:
+            orange_cntr = FindMask(contours=[c[0].contour]).getCenter()[0]
+            orange_cntr_2 = FindMask(contours=[c[1].contour]).getCenter()[0]
+            cv2.circle(vis, orange_cntr.to_int(), 6, BGR_GREEN, 2)
+            cv2.circle(vis, orange_cntr_2.to_int(), 6, BGR_RED, 2)
+            mid = (orange_cntr + orange_cntr_2) / 2
+            cv2.circle(vis, mid.to_int(), 6, BGR_YELLOW, 2)
+            cv2.line(vis, orange_cntr.to_int(), orange_cntr_2.to_int(), BGR_YELLOW, 1)
+
+            delta_x_yaw = (mask.getCenter() - mid).x
+            delta_x_speed = abs((orange_cntr - orange_cntr_2).x)
+            u = PID_yaw_gate(delta_x_yaw * 2)
+            u_speed = PID_speed_gate(delta_x_speed)
+
+            lines += [
+                (f"#0 A={c[0].getArea():.0f} C={orange_cntr.to_int()}", BGR_GREEN),
+                (f"#1 A={c[1].getArea():.0f} C={orange_cntr_2.to_int()}", BGR_RED),
+                (f"Mid = {mid.to_int()}", BGR_YELLOW),
+                (f"d_yaw={delta_x_yaw:.2f}  d_speed={delta_x_speed:.2f}", BGR_WHITE),
+                (f"u={u:.3f}  u_speed={u_speed:.3f}", BGR_CYAN),
+                (f"L={u_speed - u:.1f}  R={u_speed + u:.1f}", BGR_MAGENTA),
+            ]
+
+            show_raw(vis, lines, f"stage5 gates area={c[1].getArea():.0f}")
+            if mask is not None:
+                aquaRobot.gui.imshow("mask", mask.mask)
+
+            log(f"Этап 5: ворота d_yaw={delta_x_yaw:.2f} d_speed={delta_x_speed:.2f} "
+                f"u={u:.3f} u_speed={u_speed:.3f}", "INFO")
+            aquaRobot.motor_left.set_motor(u_speed - u)
+            aquaRobot.motor_right.set_motor(u_speed + u)
+            log(f"Этап 5: моторы L={u_speed - u:.1f}  R={u_speed + u:.1f}", "INFO")
+        else:
+            show_raw(vis, lines, f"stage5 contours={len(c)}")
+            if mask is not None:
+                aquaRobot.gui.imshow("mask", mask.mask)
+            log("Этап 5: ворота пройдены/потеряны — остановка, выход", "OK")
+            aquaRobot.sleepV(2)
+            aquaRobot.motor_left.set_motor(0)
+            aquaRobot.motor_right.set_motor(0)
+            break
+    # PID_yaw_gate.
+    aquaRobot.motor_left.set_motor(50)
+    aquaRobot.motor_right.set_motor(50)
+    time.sleep(10)
+
 
     log("=== Всё завершено, отключаюсь ===", "STEP")
     aquaRobot.gui.destroyAllWindows()

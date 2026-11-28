@@ -14,8 +14,8 @@ class AquaRobot:
         self.video = None
         self.sizeFrame = sizeFrame
         self.camera = camera.HardCamera(sizeFrame)
-        self.motor_left = motors.HardMotor(pwm_channel=motors.PWM_CHANNEL_1, hz=motors.PWM_FREQ, chip=motors.PWM_CHIP)
-        self.motor_right = motors.HardMotor(pwm_channel=motors.PWM_CHANNEL_2, hz=motors.PWM_FREQ, chip=motors.PWM_CHIP)
+        self.motor_left = motors.HardMotor(pwm_channel=motors.PWM_CHANNEL_2, hz=motors.PWM_FREQ, chip=motors.PWM_CHIP)
+        self.motor_right = motors.HardMotor(pwm_channel=motors.PWM_CHANNEL_1, hz=motors.PWM_FREQ, chip=motors.PWM_CHIP)
         self.gui = webGUI.WebGUI()
 
     def start(self, cv2=None, FPS=30, OUTPUT_FILE="output.mp4"):
@@ -42,4 +42,9 @@ class AquaRobot:
         while time_start + sleep_time > time.time():
             self.video.write(self.camera.get_frame())
             time.sleep(1 / self.FPS)
+class AquaRobot_NO_ARM(AquaRobot):
+    def __init__(self, *arg, **karg):
+        super.__init__(*arg, **karg)
+        self.motor_left = 
+        self.motor_right = 
 
