@@ -1,16 +1,17 @@
 import asyncio
 import sys
 from pathlib import Path
-
 sys.path.append(str(Path(__file__).parent))
-import control.camera.camera as camera
+from control.abstractions import Null
+import control.camera.camera_shared as camera
 import control.motor.motors as motors
 import control.web.webGUI as webGUI
+import control.abstractions as abstractions
 import time
 
 
 class AquaRobot:
-    def __init__(self, sizeFrame=(820, 616)):
+    def __init__(self, sizeFrame=(820*4, 616*4)):
         self.video = None
         self.sizeFrame = sizeFrame
         self.camera = camera.HardCamera(sizeFrame)
@@ -44,7 +45,7 @@ class AquaRobot:
             time.sleep(1 / self.FPS)
 class AquaRobot_NO_ARM(AquaRobot):
     def __init__(self, *arg, **karg):
-        super.__init__(*arg, **karg)
-        self.motor_left = 
-        self.motor_right = 
+        super().__init__(*arg, **karg)
+        self.motor_left = abstractions.Null()
+        self.motor_right = abstractions.Null()
 

@@ -70,44 +70,9 @@ if __name__ == '__main__':
     try:
         while True:
             print("\n--- Полный вперёд (+100%) ---")
-            set_motor(pwm1, 100)
-            set_motor(pwm2, 100)
-            time.sleep(3)
-
-            print("\n--- Стоп (0%) ---")
-            set_motor(pwm1, 0)
-            set_motor(pwm2, 0)
-            time.sleep(3)
-
-            print("\n--- Полный назад (-100%) ---")
-            set_motor(pwm1, -100)
-            set_motor(pwm2, -100)
-            time.sleep(3)
-
-            print("\n--- Стоп (0%) ---")
-            set_motor(pwm1, 0)
-            set_motor(pwm2, 0)
-            time.sleep(3)
-
-            print("\n--- Полный поворот (-100%, 100%) ---")
-            set_motor(pwm1, -100)
-            set_motor(pwm2, 100)
-            time.sleep(3)
-
-            print("\n--- Стоп (0%) ---")
-            set_motor(pwm1, 0)
-            set_motor(pwm2, 0)
-            time.sleep(3)
-
-            print("\n--- Полный поворот (100%, -100%) ---")
-            set_motor(pwm1, 100)
-            set_motor(pwm2, -100)
-            time.sleep(3)
-
-            print("\n--- Стоп (0%) ---")
-            set_motor(pwm1, 0)
-            set_motor(pwm2, 0)
-            time.sleep(3)
+            set_motor(pwm1, 30)
+            set_motor(pwm2, 30)
+            time.sleep(30)
     except KeyboardInterrupt:
         print("\nПрограмма остановлена пользователем.")
     finally:

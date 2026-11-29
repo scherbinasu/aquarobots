@@ -1,165 +1,294 @@
-import os, traceback
+import json
+import os
+import re
+import threading
+import time
+import traceback
+from pathlib import Path
 
 import cv2
-from control.camera.camera import HardCamera
-from findMask import *
+import numpy as np
+
+from control.camera.camera_shared import HardCamera
 from control.web.webGUI import WebGUI
-import json
-import findOpenCV as findOpenCV
+
+import findOpenCV
 
 
-def save_python_lib_color(presets):
-    with open('/home/ubuntu/aquarobots/new/colors.py', "w") as f:
-        data = f'''
-Red = {presets['1']}
-Green = {presets['2']}
-Yellow = {presets['3']}
-Orange = {presets['4']}
-        '''
-        f.write(data)
+# ---------------------------------------------------------------------------
+# Файл пресетов (маски). Раньше путь был зашит как
+# /home/ubuntu/aquarobots/new/colors.py; теперь ищется рядом со скриптом,
+# чтобы скрипт работал и в репозитории, и на роботе.
+# ---------------------------------------------------------------------------
+COLORS_FILE_NAME = "colors.py"
+
+# Настройки нагрузки на кадр
+MIN_CONTOUR_AREA = 40      # мусорные контуры меньше этого не считаем
+MAX_CONTOURS = 40          # больше не рисуем (иначе drawContours съедает CPU)
+MAX_SIGMA = 5.0            # предел размытия: sigma=10 -> ядро ~61x61 на каждый кадр
 
 
-def parse_python_lib_color():
-    PRESETS = {}
-    with open('/home/ubuntu/aquarobots/new/colors.py', 'r') as f:
-        data = f.read()
-        print(data)
-        data = data.split('{')
-        for i, line in enumerate(data[1:]):
-            line = line.split('}')[0].replace("'", '"')
-            PRESETS[str(i + 1)] = json.loads("{" + line + "}")
-    return PRESETS
+def _colors_path():
+    """Ищет файл пресетов: env -> new/colors.py -> robot/control/colors.py -> /home/ubuntu/..."""
+    env = os.environ.get("MASK_COLORS_FILE")
+    if env:
+        return Path(env)
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here.parent / COLORS_FILE_NAME,              # new/colors.py (его импортирует main.py)
+        here / "control" / COLORS_FILE_NAME,         # new/robot/control/colors.py
+        here / COLORS_FILE_NAME,
+        Path("/home/ubuntu/aquarobots/new") / COLORS_FILE_NAME,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError(
+        "Не найден файл пресетов. Искал: " + ", ".join(str(p) for p in candidates))
 
 
-# ---- 4 пресета (маски). Ключи должны совпадать с col ----
-PRESETS = parse_python_lib_color()
-print(PRESETS)
+_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*(\{.*\})\s*$")
+
+
+def parse_colors(path):
+    """Читает `Name = {..}` строки и возвращает {name: {param: int}} в порядке файла."""
+    presets = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = _ASSIGN_RE.match(line)
+        if not match:
+            continue
+        name, body = match.group(1), match.group(2)
+        try:
+            parsed = json.loads(body.replace("'", '"'))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        try:
+            presets[name] = {k: int(v) for k, v in parsed.items()}
+        except (TypeError, ValueError):
+            continue
+    if not presets:
+        raise ValueError(f"В {path} не найдено ни одного пресета вида `Name = {{...}}`")
+    return presets
+
+
+def save_colors(path, presets):
+    """Атомарная запись пресетов (временный файл + os.replace)."""
+    lines = [""]
+    for name, params in presets.items():
+        lines.append(f"{name} = {dict(params)}")
+    data = "\n".join(lines) + "\n"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(data, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class Params:
+    """Текущие параметры маски. Словарь никогда не мутируется на месте:
+    при изменении создаётся новый и подменяется целиком, поэтому поток кадров
+    всегда получает согласованный снимок."""
+
+    def __init__(self, presets, slot):
+        self._lock = threading.Lock()
+        self.presets = presets
+        self._slot = slot
+        self._col = dict(presets[slot])
+
+    def get(self):
+        with self._lock:
+            return self._col
+
+    def slot(self):
+        with self._lock:
+            return self._slot
+
+    def set(self, key, value):
+        with self._lock:
+            col = dict(self._col)
+            col[key] = value
+            self._col = col
+
+    def load(self, slot):
+        slot = str(slot)
+        if slot not in self.presets:
+            return False
+        with self._lock:
+            self._slot = slot
+            self._col = dict(self.presets[slot])
+        return True
+
+    def save_current(self):
+        with self._lock:
+            self.presets[self._slot] = dict(self._col)
+            return self._slot, dict(self._col)
+
+
+_last_error = [0.0]
+
+
+def _report_error():
+    """Печатает traceback не чаще раза в 2 секунды, чтобы не залить консоль."""
+    now = time.monotonic()
+    if now - _last_error[0] > 2.0:
+        _last_error[0] = now
+        traceback.print_exc()
+
+
 def findObj(frame, paramsObj):
+    """Возвращает (hsv, contours, FindMask, лучший FindContour).
+
+    При ошибке возвращает 4 значения, чтобы распаковка в main() не падала.
+    """
     try:
         lower = (int(paramsObj['h_min']), int(paramsObj['s_min']), int(paramsObj['v_min']))
         upper = (int(paramsObj['h_max']), int(paramsObj['s_max']), int(paramsObj['v_max']))
-        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        frame[:, :, 0] += paramsObj['addH']
-        frame[:, :, 0] %= 180
-        if paramsObj['blur'] > 0:
-            frame = cv2.GaussianBlur(frame, (0, 0), sigmaX=paramsObj['blur'] / 50, sigmaY=paramsObj['blur'] / 50)
-        masked = cv2.inRange(frame, lower, upper)
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+
+        # uint8-переполнение: 100 + 180 = 280 -> 24, а нужно 280 % 180 = 100.
+        add_h = int(paramsObj['addH'])
+        if add_h:
+            hsv[:, :, 0] = (hsv[:, :, 0].astype(np.int16) + add_h) % 180
+
+        sigma = float(paramsObj['blur']) / 50.0
+        sigma = min(max(sigma, 0.0), MAX_SIGMA)
+        if sigma >= 0.3:
+            hsv = cv2.GaussianBlur(hsv, (0, 0), sigmaX=sigma, sigmaY=sigma)
+
+        masked = cv2.inRange(hsv, lower, upper)
         obrez = int(paramsObj['obrez'])
         if obrez > 0:
             masked[:obrez, :] = 0
 
-        masked = findOpenCV.FindMask(masked)
-        c = masked.findContours()
-        c = list(filter(lambda x: paramsObj['com_max'] / 100 >= x.compactness() >= paramsObj['com_min'] / 100, c))
-        c = list(filter(lambda x: paramsObj['nu2_max'] / 100 >= x.moment()['nu20'] >= paramsObj['nu2_min'] / 100, c))
-        c = sorted(c, key=lambda x: x.getArea(), reverse=True)
-        return frame, c, masked, (c[0] if c else None)
+        mask_obj = findOpenCV.FindMask(masked)
+        com_min = float(paramsObj['com_min']) / 100.0
+        com_max = float(paramsObj['com_max']) / 100.0
+        nu2_min = float(paramsObj['nu2_min']) / 100.0
+        nu2_max = float(paramsObj['nu2_max']) / 100.0
+
+        # Площадь считается через contourArea и стоит копейки, а moments() --
+        # дорого, поэтому сначала отсекаем мусор по площади.
+        contours = [c for c in mask_obj.findContours() if c.getArea() >= MIN_CONTOUR_AREA]
+        contours = [c for c in contours if com_min <= c.compactness() <= com_max]
+        contours = [c for c in contours if nu2_min <= c.moment()['nu20'] <= nu2_max]
+        contours.sort(key=lambda c: c.getArea(), reverse=True)
+        contours = contours[:MAX_CONTOURS]
+
+        return hsv, contours, mask_obj, (contours[0] if contours else None)
     except Exception:
-        traceback.print_exc()
-        return [], None, None
+        _report_error()
+        return frame, [], None, None
+
 
 def main():
+    colors_path = _colors_path()
+    presets = parse_colors(colors_path)
+    print(f"Пресеты: {colors_path} -> {list(presets)}")
+
+    first_slot = next(iter(presets))
+    params = Params(presets, first_slot)
+
     cap = HardCamera(size=(820, 616))
     cap.start()
 
     gui = WebGUI(host='0.0.0.0', port=5000)
 
-    # Рабочая копия параметров активного пресета — мутируется на месте.
-    current_slot = ["1"]
-    col = dict(PRESETS[current_slot[0]])
-
-    KEYS = ["h_min", "h_max", "s_min", "s_max", "v_min", "v_max", 'com_min', 'com_max', 'nu2_min', 'nu2_max', "obrez", "addH", 'blur']
+    KEYS = ["h_min", "h_max", "s_min", "s_max", "v_min", "v_max",
+            'com_min', 'com_max', 'nu2_min', 'nu2_max', "obrez", "addH", 'blur']
     LABELS = {
         "h_min": "H Min", "h_max": "H Max",
         "s_min": "S Min", "s_max": "S Max",
         "v_min": "V Min", "v_max": "V Max",
-        'com_min': "Com Min",'com_max': "Com Max",
-        'nu2_min': "nu2 Min",'nu2_max': "nu2 Mas",
-        "obrez": "Obrez", "addH" : "add Hue", 'blur': 'Blur'
+        'com_min': "Com Min", 'com_max': "Com Max",
+        'nu2_min': "nu2 Min", 'nu2_max': "nu2 Mas",
+        "obrez": "Obrez", "addH": "add Hue", 'blur': 'Blur'
     }
     MAXS = {
         "h_min": 180, "h_max": 180,
         "s_min": 255, "s_max": 255,
         "v_min": 255, "v_max": 255,
-        'com_min':100, 'com_max':100,
-        'nu2_min':100, 'nu2_max':100,
+        'com_min': 100, 'com_max': 100,
+        'nu2_min': 100, 'nu2_max': 100,
         "obrez": 480, "addH": 180,
-        "blur": 500
+        "blur": 250
     }
 
-    # Регистрируем слайдеры
+    col = params.get()
     for key in KEYS:
+        if key not in col:
+            continue
+
         def make_cb(k):
             def cb(val):
-                col[k] = int(val)
+                params.set(k, int(val))
 
             return cb
-        print(key)
+
         gui.createTrackbar(key, "control", col[key], MAXS[key],
                            make_cb(key), label=LABELS[key])
 
     # ---- переключение пресета ----
     def load_slot(slot_key):
-        current_slot[0] = str(slot_key)
-        col.clear()
-        col.update(PRESETS[current_slot[0]])
-        # Обновить слайдеры в UI
+        if not params.load(slot_key):
+            print(f"[preset] неизвестный пресет: {slot_key!r}")
+            return
+        current = params.get()
         for k in KEYS:
-            gui.setTrackbarPos(k, col[k])
+            if k in current:
+                gui.setTrackbarPos(k, current[k])
 
     # ---- сохранение в активный пресет ----
     def save_slot():
-        PRESETS[current_slot[0]] = dict(col)
-        save_python_lib_color(PRESETS)
-        print(f"[preset {current_slot[0]}] saved -> {PRESETS[current_slot[0]]}")
+        slot, current = params.save_current()
+        save_colors(colors_path, presets)
+        print(f"[preset {slot}] saved -> {current}")
 
-    gui.setPresets(
-        options={"1": "Red", "2": "Green", "3": "Yellow", "4": "Orange"},
-        value=current_slot[0],
-        callback=load_slot,
-    )
+    gui.setPresets(options={name: name for name in presets},
+                   value=first_slot,
+                   callback=load_slot)
     gui.onSave(save_slot)
 
     # ---- ArUco ----
     aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_1000)
-    params = cv2.aruco.DetectorParameters()
-    detector = cv2.aruco.ArucoDetector(aruco_dict, params)
+    aruco_params = cv2.aruco.DetectorParameters()
+    detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
 
     gui.start()
     print("Сервер запущен. Откройте в браузере: http://<IP-адрес>:5000")
 
-    while True:
-        frame = cap.get_frame()
-        if frame is None:
-            continue
+    try:
+        while gui.isRunning():
+            frame = cap.get_frame()
+            if frame is None:
+                time.sleep(0.05)
+                continue
 
-        frame, m1, m2, m3 = findObj(frame, col)
+            # Маркеры и "raw" — по исходному BGR-кадру (findObj переводит в HSV).
+            corners, ids, _ = detector.detectMarkers(frame)
+            if ids is not None:
+                cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+            gui.imshow("raw", frame)
 
-        corners, ids, _ = detector.detectMarkers(frame)
-        if ids is not None:
-            cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+            _, contours, mask_obj, biggest = findObj(frame, params.get())
 
-        gui.imshow("raw", frame)
+            canvas = np.zeros(frame.shape[:2], dtype=np.uint8)
+            if contours:
+                cv2.drawContours(canvas, [c.contour for c in contours], -1, 255, -1)
+            gui.imshow("masked", canvas)
 
-        # m1 — список FindContour -> извлекаем "сырые" cv2-контуры
-        canvas = np.zeros(frame.shape[:2], dtype=np.uint8)
-        if isinstance(m1, list) and m1:
-            cv2.drawContours(canvas, [c.contour for c in m1], -1, 255, -1)
-        gui.imshow("masked", canvas)
+            if mask_obj is not None:
+                gui.imshow("masked2", mask_obj.mask)
 
-        # m2 — объект FindMask -> берём .mask
-        if hasattr(m2, "mask"):
-            gui.imshow("masked2", m2.mask)
+            if biggest is not None:
+                gui.imshow("masked3", biggest.genImg(frame.shape))
 
-        # m3 — объект FindContour -> рисуем через genImg
-        if hasattr(m3, "genImg"):
-            gui.imshow("masked3", m3.genImg(frame.shape))
-
-        if gui.waitKey(30) == ord('q'):
-            break
-
-    cap.release()
-    gui.destroyAllWindows()
+            gui.waitKey(30)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cap.release()
+        gui.destroyAllWindows()
 
 
 if __name__ == '__main__':

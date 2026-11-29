@@ -97,7 +97,27 @@ class Vector:
     def __invert(self):
         return Vector((self.radians - math.pi) % (math.pi * 2))
 
+class Null:
+    def __getattr__(self, name):
+        return self
 
+    def __call__(self, *args, **kwargs):
+        return None
+
+    def __getitem__(self, key):
+        return None
+
+    def __setitem__(self, key, value):
+        pass
+
+    def __iter__(self):
+        return iter(())
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return "<Null>"
 
 class PID_regulator():
     _old_err = 0

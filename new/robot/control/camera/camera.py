@@ -26,9 +26,10 @@ class HardCamera:
             self.start()   # автоматически запускаем, если забыли
         # Захват кадра (блокируется до получения кадра)
         frame = self.picam2.capture_array()
-        # Отражение по горизонтали и вертикали (если нужно – уберите или измените)
-        frame = cv2.flip(cv2.flip(frame, 1), 0)
-        # Конвертация из RGBA в BGR
+        # Отражение по горизонтали и вертикали (поворот на 180°) одним проходом.
+        frame = cv2.flip(frame, -1)
+        # XRGB8888 приходит как BGRA (X в старшем байте), поэтому отбрасываем
+        # 4-й канал — получаем BGR для OpenCV.
         frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGBA2RGB)
         return frame_bgr
 

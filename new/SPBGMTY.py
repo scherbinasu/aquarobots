@@ -1,12 +1,12 @@
-import SPBGMY_colors as colors
+import SPBGMTY_colors as colors
 import datetime, time
 import traceback
 import numpy as np
 import cv2
 from robot.findMask import *
-from robot.robot import AquaRobot
+from robot.robot import AquaRobot, AquaRobot_NO_ARM
 from control.web.webGUI import WebGUI
-import RPi.GPIO as GPIO
+# import RPi.GPIO as GPIO
 import robot.findOpenCV as findOpenCV
 
 
@@ -189,7 +189,15 @@ def findObj(frame, paramsObj):
             masked[:obrez, :] = 0
 
         masked = findOpenCV.FindMask(masked)
+        # Пороги площади контура считаются от площади самой маски (ползунки
+        # Area Min/Max % в SPBGMTY_findMaskWebGUI.py), поэтому маска растёт
+        # или сжимается — границы едут вместе с ней.
+        min_area, max_area = findOpenCV.mask_area_bounds(
+            cv2.countNonZero(masked.mask),
+            paramsObj.get('area_min', 0),
+            paramsObj.get('area_max', 100))
         c = masked.findContours()
+        c = list(filter(lambda x: min_area <= x.getArea() <= max_area, c))
         c = list(filter(lambda x: paramsObj['com_max'] / 100 >= x.compactness() >= paramsObj['com_min'] / 100, c))
         c = list(filter(lambda x: paramsObj['nu2_max'] / 100 >= x.moment()['nu20'] >= paramsObj['nu2_min'] / 100, c))
         c = sorted(c, key=lambda x: x.getArea(), reverse=True)
@@ -201,20 +209,19 @@ def findObj(frame, paramsObj):
 
 
 def water_color_find(frame):
-    _, cs_red = findObj(frame, Water_Red)
-    _, cs_green = findObj(frame, Water_Green)
-    _, cs_yellow = findObj(frame, Water_Yellow)
-    c_red = max(cs_red, key=cv2.contourArea)
-    c_green = max(cs_green, key=cv2.contourArea)
-    c_yellow = max(cs_yellow, key=cv2.contourArea)
-    c_best = max([c_red, c_green, c_yellow], key=cv2.contourArea)
-    if cv2.contourArea(c_best) < 100:
+    best_area = -1.0
+    best_name = None
+    for name, params in (("Red", Water_Red), ("Green", Water_Green), ("Yellow", Water_Yellow)):
+        _, cs = findObj(frame, params)
+        if not cs:
+            continue
+        area = cs[0].getArea()   # findObj уже сортирует контуры по убыванию площади
+        if area > best_area:
+            best_area, best_name = area, name
+    if best_name is None or best_area < 100:
         return None
-    color_find = {str(c_red): "Red", str(c_green): "Green", str(c_yellow): "Yellow"}[str(c_best)]
-    log("C_best: " + str(cv2.contourArea(c_best))+', color: ' + color_find)
-    return {"Red": Red,
-            "Green": Green,
-            "Yellow": Yellow}[color_find]
+    log(f"C_best: A={best_area:.1f}, color: {best_name}")
+    return best_name, {"Red": Red, "Green": Green, "Yellow": Yellow}[best_name]
 
 
 # =========================================================
@@ -224,15 +231,15 @@ try:
     log("=== Старт программы ===", "STEP")
     log(f"OpenCV: {cv2.__version__}", "INFO")
 
-    GPIO.setmode(GPIO.BCM)
-    GPIO.setup(4, GPIO.IN)
-    log(f"GPIO BCM инициализирован, вход 4 = {GPIO.input(4)}", "INFO")
+    # GPIO.setmode(GPIO.BCM)
+    # GPIO.setup(4, GPIO.IN)
+    # log(f"GPIO BCM инициализирован, вход 4 = {GPIO.input(4)}", "INFO")
 
     log("Создание AquaRobot...", "INFO")
-    aquaRobot = AquaRobot()
+    aquaRobot = AquaRobot_NO_ARM()
     log("Запуск AquaRobot (камера + моторы + веб-интерфейс)...", "INFO")
-    aquaRobot.start(cv2=cv2, FPS=5)
-    aquaRobot.motor_right.cor_kf =  1.1
+    aquaRobot.start(cv2=cv2, FPS=16)
+    # aquaRobot.motor_right.cor_kf =  1.1
     log("AquaRobot запущен успешно", "OK")
 
     Red    = colors.Red
@@ -259,6 +266,11 @@ try:
     h, w = img.shape[:2]
     frame_center = Point(w / 2.0, h / 2.0)
     # ---------- ЭТАП 1: поворот к воротам ----------
+    log("ДА", "STEP")
+    aquaRobot.motor_right.cor_kf = 1.025
+    aquaRobot.motor_left.set_motor(30)
+    aquaRobot.motor_right.set_motor(30)
+    # aquaRobot.sleepV(10)
     log("=== ЭТАП 1: поворот к воротам ===", "STEP")
     while True:
         img = aquaRobot.camera.get_frame()
@@ -266,8 +278,11 @@ try:
             color_find_water = water_color_find(img)
         mask, contours = findObj(img, BYI_1)
         mask2, contours2 = findObj(img, BYI_2)
-        mask = cv2.bitwise_or(mask, mask2)
-        contours = contours+contours2
+        if mask is None or mask2 is None:
+            log("findObj вернул None — пропуск кадра", "WARN")
+            continue
+        mask = findOpenCV.FindMask(cv2.bitwise_or(mask.mask, mask2.mask))
+        contours = contours + contours2
 
         vis = img.copy()
         draw_crosshair(vis, BGR_GRAY)
@@ -287,7 +302,7 @@ try:
         if mask is not None:
             aquaRobot.gui.imshow("mask", mask.mask)
 
-        if len(contours) >= 2 and contours[1].getArea() > 500:
+        if len(contours) >= 2 and contours[1].getArea() > 100:
             log(f"Ворота найдены: #1 A={contours[1].getArea():.1f} — стоп", "OK")
             aquaRobot.motor_left.set_motor(0)
             aquaRobot.motor_right.set_motor(0)
@@ -305,8 +320,13 @@ try:
             color_find_water = water_color_find(img)
         mask, c = findObj(img, BYI_1)
         mask2, c2 = findObj(img, BYI_2)
-        mask = cv2.bitwise_or(mask, mask2)
-        c = c + c2
+        if mask is None or mask2 is None:
+            log("findObj вернул None — пропуск кадра", "WARN")
+            continue
+        mask = findOpenCV.FindMask(cv2.bitwise_or(mask.mask, mask2.mask))
+        if len(c) == 0 or len(c2) == 0:
+            continue
+        c = c[:1] + c2[:1]
 
         vis = img.copy()
         draw_crosshair(vis, BGR_GRAY)
@@ -318,7 +338,7 @@ try:
             (f"Контуров: {len(c)}", BGR_WHITE),
         ]
 
-        if len(c) >= 2 and c[1].getArea() > 500:
+        if len(c) >= 2 and c[1].getArea() > 100:
             orange_cntr   = FindMask(contours=[c[0].contour]).getCenter()[0]
             orange_cntr_2 = FindMask(contours=[c[1].contour]).getCenter()[0]
             cv2.circle(vis, orange_cntr.to_int(),   6, BGR_GREEN, 2)
@@ -327,7 +347,7 @@ try:
             cv2.circle(vis, mid.to_int(), 6, BGR_YELLOW, 2)
             cv2.line(vis, orange_cntr.to_int(), orange_cntr_2.to_int(), BGR_YELLOW, 1)
 
-            delta_x_yaw   = (mask.getCenter() - mid).x
+            delta_x_yaw   = (frame_center - mid).x
             delta_x_speed = abs((orange_cntr - orange_cntr_2).x)
             u       = PID_yaw_gate(delta_x_yaw * 2)
             u_speed = PID_speed_gate(delta_x_speed)
@@ -362,29 +382,29 @@ try:
     if color_find_water is None:
         color_find_water = Red
     # ---------- ЭТАП 3: проезд через порт ----------
-    log("=== ЭТАП 2: проезд через ворота ===", "STEP")
+    log("=== ЭТАП 3: проезд через ворота ===", "STEP")
     while True:
             img = aquaRobot.camera.get_frame()
-            mask, c = findObj(img, color_find_water)
+            mask, c = findObj(img, color_find_water[-1])
 
             vis = img.copy()
             draw_crosshair(vis, BGR_GRAY)
             if c:
-                overlay_contours(vis, c[:2], BGR_BYI_1, alpha=0.4, thickness=2)
+                overlay_contours(vis, c[:1], BGR_BYI_1, alpha=0.4, thickness=2)
 
             lines = [
                 ("ЭТАП 3: проезд через порт", BGR_YELLOW),
                 (f"Контуров: {len(c)}", BGR_WHITE),
-                (f"Найденный цвет: {color_find_water}", BGR_CYAN),
+                (f"Найденный цвет: {color_find_water[0]}", BGR_CYAN),
             ]
 
-            if len(c) >= 1 and c[1].getArea() > 500:
+            if len(c) >= 1 and c[0].getArea() > 50:
                 orange_cntr = FindMask(contours=[c[0].contour]).getCenter()[0]
                 cv2.circle(vis, orange_cntr.to_int(), 6, BGR_GREEN, 2)
                 mid = orange_cntr
                 cv2.circle(vis, mid.to_int(), 6, BGR_YELLOW, 2)
 
-                delta_x_yaw = (mask.getCenter() - mid).x
+                delta_x_yaw = (frame_center - mid).x
                 delta_x_speed = abs(orange_cntr.x)
                 u = PID_yaw_gate(delta_x_yaw * 2)
                 u_speed = PID_speed_gate(delta_x_speed)
@@ -397,7 +417,7 @@ try:
                     (f"L={u_speed - u:.1f}  R={u_speed + u:.1f}", BGR_MAGENTA),
                 ]
 
-                show_raw(vis, lines, f"stage2 gates area={c[1].getArea():.0f}")
+                show_raw(vis, lines, f"stage2 gates area={c[0].getArea():.0f}")
                 if mask is not None:
                     aquaRobot.gui.imshow("mask", mask.mask)
 
@@ -410,7 +430,7 @@ try:
                 show_raw(vis, lines, f"stage2 contours={len(c)}")
                 if mask is not None:
                     aquaRobot.gui.imshow("mask", mask.mask)
-                log("Ворота пройдены/потеряны — остановка, выход", "OK")
+                log("Порт пройден/потерян — остановка, выход", "OK")
                 aquaRobot.sleepV(2)
                 aquaRobot.motor_left.set_motor(0)
                 aquaRobot.motor_right.set_motor(0)
@@ -421,7 +441,7 @@ try:
     aquaRobot.gui.destroyAllWindows()
     log("Веб-интерфейс остановлен", "OK")
 
-except Exception as e:
-    log(f"КРИТИЧЕСКАЯ ОШИБКА: {e}", "ERROR")
+except:
+    log(f"КРИТИЧЕСКАЯ ОШИБКА: \n{traceback.format_exc()}", "ERROR")
     traceback.print_exc()
     aquaRobot.stop()

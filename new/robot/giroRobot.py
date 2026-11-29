@@ -2,7 +2,7 @@ import asyncio
 import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent))
-import control.camera.camera as camera
+import control.camera.camera_shared as camera
 import control.motor.motors as motors
 import control.web.webGUI as webGUI
 import control.gyroscope.gyroscope as gyroscope
